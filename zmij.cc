@@ -711,6 +711,29 @@ struct data {
   float_shift_table float_shifts = exp_shift_table::enable
                                        ? float_shift_table::make()
                                        : float_shift_table();
+
+  // The high half of 10**(-dec_exp - 1) by raw float exponent, so that the
+  // float path loads it straight from the exponent.
+  struct float_pow10_table {
+    uint64_t data[exp_shift_table::enable
+                      ? float_traits<float>::exp_mask + 1
+                      : 1] = {};
+    static ZMIJ_CONSTEXPR auto make() -> float_pow10_table {
+      float_pow10_table t;
+      for (int raw_exp = 0; raw_exp < int(sizeof(t.data) / 8) &&
+                            exp_shift_table::enable;
+           ++raw_exp) {
+        int bin_exp = raw_exp - float_traits<float>::exp_offset;
+        if (raw_exp == 0) ++bin_exp;
+        t.data[raw_exp] =
+            zmij::detail::compute_pow10(-compute_dec_exp(bin_exp) - 1).hi;
+      }
+      return t;
+    }
+  };
+  float_pow10_table float_pow10s = exp_shift_table::enable
+                                       ? float_pow10_table::make()
+                                       : float_pow10_table();
 };
 alignas(64) constexpr data static_data = {};
 
@@ -1140,7 +1163,13 @@ ZMIJ_INLINE auto to_decimal(UInt bin_sig, int64_t raw_exp, bool regular,
     unsigned float_shift =
         (exp_shift_table::enable ? float_shifts[raw_exp] : shift) +
         unsigned(float_extra_shift - exp_shift_table::extra_shift);
-    uint64_t pow10_hi = d.pow10_significands[-dec_exp - 1].hi;
+    // Loaded straight from the exponent, which shortens the chain into the
+    // multiply.
+    const uint64_t* pow10s = d.float_pow10s.data;
+    if (ZMIJ_AARCH64) ZMIJ_ASM(("" : "+r"(pow10s)));
+    uint64_t pow10_hi = exp_shift_table::enable
+                            ? pow10s[raw_exp]
+                            : d.pow10_significands[-dec_exp - 1].hi;
     uint64_t p = umul128_hi64(pow10_hi + 1, uint64_t(bin_sig) << float_shift);
 
     uint64_t integral = p >> float_extra_shift;
