@@ -687,6 +687,30 @@ struct data {
   // shift left by 1 (drops the leading '0' of a 16-digit significand).
   unsigned char shift_shuffle[17] = {0, 1,  2,  3,  4,  5,  6,  7, 8,
                                      9, 10, 11, 12, 13, 14, 15, 0};
+
+  // The exp_shift_table shift by raw float exponent, so that the float path
+  // has a table of its own.
+  struct float_shift_table {
+    unsigned char data[exp_shift_table::enable
+                           ? float_traits<float>::exp_mask + 1
+                           : 1] = {};
+    static ZMIJ_CONSTEXPR auto make() -> float_shift_table {
+      float_shift_table t;
+      for (int raw_exp = 0;
+           raw_exp < int(sizeof(t.data)) && exp_shift_table::enable;
+           ++raw_exp) {
+        int bin_exp = raw_exp - float_traits<float>::exp_offset;
+        if (raw_exp == 0) ++bin_exp;
+        int dec_exp = compute_dec_exp(bin_exp);
+        t.data[raw_exp] = uint8_t(compute_exp_shift(bin_exp, dec_exp + 1) +
+                                  exp_shift_table::extra_shift);
+      }
+      return t;
+    }
+  };
+  float_shift_table float_shifts = exp_shift_table::enable
+                                       ? float_shift_table::make()
+                                       : float_shift_table();
 };
 alignas(64) constexpr data static_data = {};
 
@@ -1108,16 +1132,24 @@ ZMIJ_INLINE auto to_decimal(UInt bin_sig, int64_t raw_exp, bool regular,
 
   if (num_bits == 32) {
     constexpr int float_extra_shift = 32;
-    shift = uint8_t(shift + float_extra_shift - exp_shift_table::extra_shift);
+    // The shift is loaded by raw exponent. On arm64 the table goes into a
+    // register base so that the load needs no add. It stays an unsigned int:
+    // a narrower type would put an extension in front of its uses.
+    const unsigned char* float_shifts = d.float_shifts.data;
+    if (ZMIJ_AARCH64) ZMIJ_ASM(("" : "+r"(float_shifts)));
+    unsigned float_shift =
+        (exp_shift_table::enable ? float_shifts[raw_exp] : shift) +
+        unsigned(float_extra_shift - exp_shift_table::extra_shift);
     uint64_t pow10_hi = d.pow10_significands[-dec_exp - 1].hi;
-    uint64_t p = umul128_hi64(pow10_hi + 1, uint64_t(bin_sig) << shift);
+    uint64_t p = umul128_hi64(pow10_hi + 1, uint64_t(bin_sig) << float_shift);
 
     uint64_t integral = p >> float_extra_shift;
     // 32 bits suffice for the rounding checks, as float-check verifies.
     uint32_t fractional = uint32_t(p);
 
-    // Fits: shift is at most 32, so pow10_hi >> (65 - shift) < 2**31.
-    uint32_t half_ulp = uint32_t((pow10_hi >> (65 - shift)) + even);
+    // Fits: float_shift is at most 32, so pow10_hi >> (65 - float_shift) <
+    // 2**31.
+    uint32_t half_ulp = uint32_t((pow10_hi >> (65 - float_shift)) + even);
     bool round_up = uint32_t(fractional + half_ulp) < fractional;
     bool round_down = half_ulp > fractional;
     integral += round_up;
