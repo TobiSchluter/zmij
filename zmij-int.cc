@@ -48,10 +48,18 @@ static_assert(!ZMIJ_USE_FMA || ZMIJ_USE_SSE4_1, "FMA requires SSE4.1");
 
 // The u64 kernel in write_unsigned: the 20-digit grid as five 4-digit groups,
 // two group chains running side by side in the two 64-bit lanes of an XMM
-// register. Other configurations, NEON included, keep the 16 + 4 peel, and so
-// does ZMIJ_USE_CONSTEXPR=0, which can't generate the chain's tables.
+// register. Plain SSE2 has the kernel below; other configurations, NEON
+// included, keep the 16 + 4 peel, and so does ZMIJ_USE_CONSTEXPR=0, which
+// can't generate the kernels' tables.
 #define ZMIJ_USE_U64_LANE_CHAIN \
   (ZMIJ_USE_SSE4_1 && ZMIJ_USE_INT128 && ZMIJ_USE_CONSTEXPR)
+
+// The u64 kernel of plain SSE2, which has no byte shuffle to left-align the
+// digits with: blocks of 4 + 8 + 8 digits, the one holding the leading digit
+// left-aligned by a multiply with a power of ten, each stored at its own
+// offset.
+#define ZMIJ_USE_U64_LEAD_BLOCK \
+  (ZMIJ_USE_SSE && !ZMIJ_USE_SSE4_1 && ZMIJ_USE_CONSTEXPR)
 
 // The 32-bit kernel of plain SSE2: one multiply left-aligns the value and
 // splits off its first four digits, with the multiplier picked by the MSB
@@ -341,6 +349,34 @@ struct alignas(16) u32_msb_tables {
 };
 #endif  // ZMIJ_USE_U32_MSB_SCALE
 
+#if ZMIJ_USE_U64_LEAD_BLOCK
+// Tables of the plain-SSE2 u64 kernel by digit count c in [1, 20]. The value
+// is split into blocks of 4 + 8 + 8 digits: the head, mid and low. The
+// leading block is the first 8-digit block with a digit of the value: low up
+// to 8 digits, mid above.
+struct alignas(16) u64_lead_tables {
+  // The power of ten that left-aligns the leading block in its eight-digit
+  // field: 10^(8 - n) for the n = c, c - 8 or 8 digits it holds.
+  uint64_t scale[21] = {};
+  // Store offsets. The leading block follows the head digits, at
+  // max(c - 16, 0). The low block ends the output, at c - 8; where it is the
+  // leading block itself its second copy goes to 8, past the digits.
+  uint8_t lead_off[21] = {};
+  uint8_t low_off[21] = {};
+
+  ZMIJ_CONSTEXPR u64_lead_tables() {
+    uint64_t p10[9] = {1};  // 10^i, i in [0, 8]
+    for (int i = 1; i < 9; ++i) p10[i] = p10[i - 1] * 10;
+    for (int c = 1; c <= 20; ++c) {
+      int n = c <= 8 ? c : c <= 16 ? c - 8 : 8;
+      scale[c] = p10[8 - n];
+      lead_off[c] = uint8_t(c > 16 ? c - 16 : 0);
+      low_off[c] = uint8_t(c > 8 ? c - 8 : 8);
+    }
+  }
+};
+#endif  // ZMIJ_USE_U64_LEAD_BLOCK
+
 // The NEON layout stores only rows 10..64: the index - a leading-zero count
 // of a value below 2^54 (or 64 for zero) - never goes below 10, and the
 // entry load wants byte offset index * 8 straight off the pinned data
@@ -528,6 +564,11 @@ struct data {
 #endif
 #if ZMIJ_USE_U64_LANE_CHAIN
   u64_lane_tables u64_lane;
+#endif
+#if ZMIJ_USE_U64_LEAD_BLOCK
+  u64_lead_tables u64_lead;
+#endif
+#if ZMIJ_USE_U64_LANE_CHAIN || ZMIJ_USE_U64_LEAD_BLOCK
   typename std::conditional<ZMIJ_OPTIMIZE_SIZE, head4_tables, top4_table>::type
       head4;
 #endif
@@ -679,9 +720,11 @@ auto to_bcd8(uint32_t abcdefgh) noexcept -> uint64_t {
 }
 
 // Returns the digits of n mod 100 for n < 10000, given the 32-bit fraction of
-// n * frac_tail_mul.
-ZMIJ_INLINE auto frac100_digits(uint32_t frac, const data& d) noexcept -> const
-    char* {
+// n * frac_tail_mul. Unused under ZMIJ_USE_U64_LANE_CHAIN and
+// ZMIJ_USE_U64_LEAD_BLOCK.
+[[ZMIJ_MAYBE_UNUSED]] ZMIJ_INLINE auto frac100_digits(uint32_t frac,
+                                                      const data& d) noexcept
+    -> const char* {
   // The fraction lies in [r/100, r/100 + 0.0023) for remainder r.
   return frac100_table::enable ? d.frac100.e[frac >> 25]
                                : digits2(uint64_t(frac) * 100 >> 32);
@@ -972,19 +1015,25 @@ ZMIJ_INLINE auto write_body_head16_pad(char* out, uint64_t head, uint64_t hlen,
 
 #elif ZMIJ_USE_SSE
 
-// Builds the 16 first ASCII digits of `value` in [0, 1e16), right-aligned
-// and zero-padded.
-ZMIJ_INLINE auto to_ascii16(uint64_t value, const data& d) noexcept -> __m128i {
-  uint32_t hi = uint32_t(value / 100000000);
-  uint32_t lo = uint32_t(value % 100000000);
+// Builds the ASCII digits of two values in [0, 1e8), each zero-padded to
+// eight: hi's in the low eight bytes and lo's in the high eight.
+ZMIJ_INLINE auto to_ascii8x2(uint64_t hi, uint64_t lo, const data& d) noexcept
+    -> __m128i {
   const __m128i div10k = _mm_load_si128(m128ptr(&d.div10k));
   const __m128i neg10k = _mm_load_si128(m128ptr(&d.neg10k));
-  __m128i x = _mm_set_epi64x(hi, lo);
+  __m128i x = _mm_set_epi64x(int64_t(hi), int64_t(lo));
   __m128i y = _mm_add_epi64(
       x, _mm_mul_epu32(neg10k,
                        _mm_srli_epi64(_mm_mul_epu32(x, div10k), div10k_exp)));
   y = _mm_shuffle_epi32(y, _MM_SHUFFLE(0, 1, 2, 3));
   return _mm_or_si128(to_bcd_4x4(y, d), _mm_load_si128(m128ptr(&d.zeros)));
+}
+
+// Builds the 16 first ASCII digits of `value` in [0, 1e16), right-aligned
+// and zero-padded.
+ZMIJ_INLINE auto to_ascii16(uint64_t value, const data& d) noexcept -> __m128i {
+  return to_ascii8x2(uint32_t(value / 100000000), uint32_t(value % 100000000),
+                     d);
 }
 
 // Writes value in [0, 1e16) as ASCII at dst, zero-padded.
@@ -1021,6 +1070,36 @@ ZMIJ_INLINE auto write_head7(char* out, uint32_t top, uint64_t len) noexcept
   memcpy(out, &aligned, 8);
   return out + len;
 }
+
+#  if ZMIJ_USE_U64_LEAD_BLOCK
+// Writes a 64-bit value as blocks of 4 + 8 + 8 digits: the head v / 1e16, mid
+// and low. The leading block (see u64_lead_tables) times its power of ten is
+// left-aligned in its eight-digit field, so to_ascii8x2's two lanes are
+// stored as they come: the leading block after the head digits and the low
+// block at the end, each store covering the surplus bytes of the one before
+// it.
+ZMIJ_INLINE auto write_u64(char* out, uint64_t v, const data& d) noexcept
+    -> char* {
+  uint64_t c = count_digits(v, d);
+  uint64_t q = v / 100000000;
+  uint64_t low = v - q * 100000000;
+  uint64_t head = q / 100000000;  // <= 1844
+  uint64_t mid = q - head * 100000000;
+  // A mask and not ?:, which GCC turns into a branch.
+  uint64_t lead = low ^ ((low ^ mid) & (0 - uint64_t(q != 0)));
+  d.head4.write(out, head, c, d.frac100);
+  __m128i ascii = to_ascii8x2(lead * d.u64_lead.scale[c], low, d);
+  _mm_storel_epi64(reinterpret_cast<__m128i*>(out + d.u64_lead.lead_off[c]),
+                   ascii);
+  __m128d low_block = _mm_castsi128_pd(ascii);
+  // Pinned so that Clang stores the high lane with movhps and not with
+  // pshufd + movq.
+  ZMIJ_ASM(("" : "+x"(low_block)));
+  _mm_storeh_pd(reinterpret_cast<double*>(out + d.u64_lead.low_off[c]),
+                low_block);
+  return out + c;
+}
+#  endif  // ZMIJ_USE_U64_LEAD_BLOCK
 
 #endif  // ZMIJ_USE_SSE
 
@@ -1234,6 +1313,8 @@ ZMIJ_INLINE auto write_unsigned(char* out, UInt value) noexcept -> char* {
   _mm_storeu_si128(reinterpret_cast<__m128i*>(out + d->u64_lane.body_off[c]),
                    _mm_shuffle_epi8(ascii, window));
   return out + c;
+#elif ZMIJ_USE_U64_LEAD_BLOCK
+  return write_u64(out, v, *d);
 #elif ZMIJ_USE_SSE || ZMIJ_USE_NEON
   // We peel off the last four digits and always write them at the end,
   // but if the number is below 1e16 we don't move them around but instead
