@@ -53,6 +53,17 @@ static_assert(!ZMIJ_USE_FMA || ZMIJ_USE_SSE4_1, "FMA requires SSE4.1");
 #define ZMIJ_USE_U64_LANE_CHAIN \
   (ZMIJ_USE_SSE4_1 && ZMIJ_USE_INT128 && ZMIJ_USE_CONSTEXPR)
 
+// The 32-bit kernel of plain SSE2: one multiply left-aligns the value and
+// splits off its first four digits, with the multiplier picked by the MSB
+// position and one compare. The pick is an asm sequence, so this needs a
+// GCC-compatible compiler on x86-64, and ZMIJ_USE_CONSTEXPR for the tables.
+#if defined(__GNUC__) && ZMIJ_X86_64
+#  define ZMIJ_USE_U32_MSB_SCALE \
+    (ZMIJ_USE_SSE && !ZMIJ_USE_SSE4_1 && ZMIJ_USE_CONSTEXPR)
+#else
+#  define ZMIJ_USE_U32_MSB_SCALE 0
+#endif
+
 // Declares data members that NEON loads from memory, since materializing a
 // 64-bit immediate there takes mov + 3 movk; elsewhere they are immediates.
 #if ZMIJ_USE_NEON
@@ -282,6 +293,54 @@ struct count_digits_tables {
   }
 };
 
+#if ZMIJ_USE_U32_MSB_SCALE
+// Multipliers of the plain-SSE2 32-bit kernel by MSB position, indexed like
+// count_digits_tables. A len-digit value times its multiplier has the value's
+// first four digits above bit 50 and the rest as a fraction below, which
+// left-aligns it on a 12-digit grid. Up to four digits the multiplier is
+// 2^50 * 10^(4 - len), exact; above, ceil((2^50 + 263) / 10^(len - 4)), where
+// the 263 keeps the fraction from falling below the true one when its low 18
+// bits are dropped. The values with one MSB have at most two digit counts, so
+// a row holds the multiplier of the shorter count, that of the longer one,
+// the first value with the longer count (2^32 if the row has one count) and
+// -(shorter count + 1), the form write_u32's borrow subtraction takes.
+struct alignas(16) u32_msb_tables {
+  uint64_t scale[65] = {};
+  uint64_t scale_longer[65] = {};
+  uint64_t threshold[65] = {};
+  uint64_t neg_len[65] = {};
+
+  static ZMIJ_CONSTEXPR auto make() -> u32_msb_tables {
+    u32_msb_tables tables;
+    uint64_t p10[11] = {1};  // 10^i, i in [0, 10]
+    for (int i = 1; i < 11; ++i) p10[i] = p10[i - 1] * 10;
+    uint64_t by_len[11] = {};
+    for (int len = 1; len <= 10; ++len) {
+      uint64_t fixed_one = uint64_t(1) << 50;
+      by_len[len] = len <= 4 ? fixed_one * p10[4 - len]
+                             : (fixed_one + 263 + p10[len - 4] - 1) /
+                                   p10[len - 4];
+    }
+    for (int b = 0; b < 32; ++b) {
+      int shorter = 1, longer = 1;  // digit counts of 2^b and 2^(b+1) - 1
+      while (p10[shorter] <= uint64_t(1) << b) ++shorter;
+      while (p10[longer] < uint64_t(2) << b) ++longer;
+      int i = ZMIJ_COUNT_DIGITS_BSR ? b : 63 - b;
+      tables.scale[i] = by_len[shorter];
+      tables.scale_longer[i] = by_len[longer];
+      tables.threshold[i] =
+          longer > shorter ? p10[shorter] : uint64_t(1) << 32;
+      tables.neg_len[i] = uint64_t(0) - uint64_t(shorter + 1);
+    }
+    // Row 64: n == 0 under the defined-at-zero clz form, one digit.
+    tables.scale[64] = tables.scale_longer[64] = by_len[1];
+    tables.threshold[64] = uint64_t(1) << 32;
+    tables.neg_len[64] = uint64_t(0) - 2;
+    return tables;
+  }
+};
+#endif  // ZMIJ_USE_U32_MSB_SCALE
+
 // The NEON layout stores only rows 10..64: the index - a leading-zero count
 // of a value below 2^54 (or 64 for zero) - never goes below 10, and the
 // entry load wants byte offset index * 8 straight off the pinned data
@@ -368,6 +427,7 @@ struct data {
   uint128 neg10k = splat64(::neg10k);
   uint128 zeros = splat64(::zeros);
 #  if !ZMIJ_USE_SSE4_1
+  uint128 ten_k = splat64(10000);
   // 10^lz for lz = 16 - len in [0, 15]: scaling a len-digit value by it moves
   // the MSD into the top digit of the 16-digit field.
   uint64_t scale10[16] = {1,
@@ -463,6 +523,9 @@ struct data {
   frac100_table frac100 =
       frac100_table::enable ? make_frac100() : frac100_table();
   ZMIJ_NEON_CONST uint32_t frac_mul = frac_tail_mul;
+#if ZMIJ_USE_U32_MSB_SCALE
+  u32_msb_tables u32_msb = u32_msb_tables::make();
+#endif
 #if ZMIJ_USE_U64_LANE_CHAIN
   u64_lane_tables u64_lane;
   typename std::conditional<ZMIJ_OPTIMIZE_SIZE, head4_tables, top4_table>::type
@@ -532,6 +595,45 @@ ZMIJ_INLINE auto to_bcd_4x4(__m128i y, const data& d) noexcept -> __m128i {
 #  endif  // ZMIJ_USE_SSE4_1
 
 #endif  // ZMIJ_USE_SSE
+
+#if ZMIJ_USE_U32_MSB_SCALE
+// Writes a 32-bit value with one 16-byte store; see u32_msb_tables.
+ZMIJ_INLINE auto write_u32(char* out, uint32_t value, const data& d) noexcept
+    -> char* {
+  uint64_t i = count_digits_tables::index_of(value);
+  uint64_t v = value;
+  uint64_t scale = d.u32_msb.scale[i];
+  char* end = out;
+  // The compare's borrow picks the multiplier and is subtracted, together
+  // with the negated shorter count, from the end pointer:
+  //   bool shorter = v < d.u32_msb.threshold[i];
+  //   if (!shorter) scale = d.u32_msb.scale_longer[i];
+  //   end -= d.u32_msb.neg_len[i] + shorter;
+  // Written in asm because GCC turns the select into a branch and Clang
+  // selects the address, which puts a load between the compare and the
+  // multiply.
+  ZMIJ_ASM(("cmp %[t], %[v]\n\tcmovae %[l], %[s]\n\tsbb %[n], %[e]"
+            : [s] "+r"(scale), [e] "+r"(end)
+            : [v] "r"(v), [t] "m"(d.u32_msb.threshold[i]),
+              [l] "m"(d.u32_msb.scale_longer[i]), [n] "m"(d.u32_msb.neg_len[i])
+            : "cc"));
+  // The first four digits above bit 32 over a 32-bit fraction; each product
+  // with 10^4 moves the next four digits above bit 32.
+  __m128i x = _mm_cvtsi64_si128(int64_t((v * scale) >> 18));
+  const __m128i ten_k = _mm_load_si128(m128ptr(&d.ten_k));
+  __m128i s1 = _mm_mul_epu32(x, ten_k);
+  __m128i s2 = _mm_mul_epu32(s1, ten_k);
+  // unpacklo gives [fraction, fraction, group 1, group 2]; the shuffle takes
+  // its upper half and [group 3, 0] from s2.
+  __m128i groups = _mm_castps_si128(
+      _mm_shuffle_ps(_mm_castsi128_ps(_mm_unpacklo_epi32(x, s1)),
+                     _mm_castsi128_ps(s2), _MM_SHUFFLE(2, 1, 3, 2)));
+  __m128i ascii = _mm_or_si128(to_bcd_4x4(groups, d),
+                               _mm_load_si128(m128ptr(&d.zeros)));
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(out), ascii);
+  return end;
+}
+#endif  // ZMIJ_USE_U32_MSB_SCALE
 
 // Converts abcdefgh < 1e8 to eight BCD digits, most significant first in
 // memory, given its base-10000 quotient abcd = abcdefgh / 10000. Callers that
@@ -1080,6 +1182,8 @@ ZMIJ_INLINE auto write_unsigned(char* out, UInt value) noexcept -> char* {
 #if ZMIJ_USE_SSE4_1 || ZMIJ_USE_NEON
     return write_body10(out, uint32_t(value), count_digits(uint32_t(value), *d),
                         *d);
+#elif ZMIJ_USE_U32_MSB_SCALE
+    return write_u32(out, uint32_t(value), *d);
 #else
     uint32_t high8 = uint32_t(value) / 100;
     uint32_t top4 = uint32_t(value) / 1000000;
