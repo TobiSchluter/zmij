@@ -61,6 +61,18 @@ static_assert(!ZMIJ_USE_FMA || ZMIJ_USE_SSE4_1, "FMA requires SSE4.1");
 #define ZMIJ_USE_U64_LEAD_BLOCK \
   (ZMIJ_USE_SSE && !ZMIJ_USE_SSE4_1 && ZMIJ_USE_CONSTEXPR)
 
+// The u64 kernel's power of ten picked by the MSB position and the compare
+// of count_digits, so that the multiply does not wait for a load indexed by
+// the count. The pick is an asm sequence, as in the 32-bit kernel below;
+// other compilers and ZMIJ_OPTIMIZE_SIZE, for the smaller table, take the
+// power of ten by digit count.
+#if defined(__GNUC__) && ZMIJ_X86_64
+#  define ZMIJ_USE_U64_MSB_SCALE \
+    (ZMIJ_USE_U64_LEAD_BLOCK && !ZMIJ_OPTIMIZE_SIZE)
+#else
+#  define ZMIJ_USE_U64_MSB_SCALE 0
+#endif
+
 // The 32-bit kernel of plain SSE2: one multiply left-aligns the value and
 // splits off its first four digits, with the multiplier picked by the MSB
 // position and one compare. The pick is an asm sequence, so this needs a
@@ -357,7 +369,15 @@ struct alignas(16) u32_msb_tables {
 struct alignas(16) u64_lead_tables {
   // The power of ten that left-aligns the leading block in its eight-digit
   // field: 10^(8 - n) for the n = c, c - 8 or 8 digits it holds.
+#  if ZMIJ_USE_U64_MSB_SCALE
+  // By MSB position, indexed like count_digits_tables: for the row's digit
+  // count estimate and for the count one below it, which the compare of
+  // count_digits selects.
+  uint64_t scale[65] = {};
+  uint64_t scale_shorter[65] = {};
+#  else
   uint64_t scale[21] = {};
+#  endif
   // Store offsets. The leading block follows the head digits, at
   // max(c - 16, 0). The low block ends the output, at c - 8; where it is the
   // leading block itself its second copy goes to 8, past the digits.
@@ -367,12 +387,23 @@ struct alignas(16) u64_lead_tables {
   ZMIJ_CONSTEXPR u64_lead_tables() {
     uint64_t p10[9] = {1};  // 10^i, i in [0, 8]
     for (int i = 1; i < 9; ++i) p10[i] = p10[i - 1] * 10;
+    uint64_t by_count[21] = {};
     for (int c = 1; c <= 20; ++c) {
       int n = c <= 8 ? c : c <= 16 ? c - 8 : 8;
-      scale[c] = p10[8 - n];
+      by_count[c] = p10[8 - n];
       lead_off[c] = uint8_t(c > 16 ? c - 16 : 0);
       low_off[c] = uint8_t(c > 8 ? c - 8 : 8);
     }
+#  if ZMIJ_USE_U64_MSB_SCALE
+    count_digits_tables cd = count_digits_tables::make();
+    for (int i = 0; i <= 64; ++i) {
+      int c = cd.estimate[i];
+      scale[i] = by_count[c];
+      scale_shorter[i] = by_count[c > 1 ? c - 1 : 1];
+    }
+#  else
+    for (int c = 1; c <= 20; ++c) scale[c] = by_count[c];
+#  endif
   }
 };
 #endif  // ZMIJ_USE_U64_LEAD_BLOCK
@@ -1080,7 +1111,24 @@ ZMIJ_INLINE auto write_head7(char* out, uint32_t top, uint64_t len) noexcept
 // it.
 ZMIJ_INLINE auto write_u64(char* out, uint64_t v, const data& d) noexcept
     -> char* {
+#    if ZMIJ_USE_U64_MSB_SCALE
+  // count_digits, with its compare's borrow also picking the scale:
+  //   bool shorter = v < d.cd_tables.threshold[z];
+  //   if (shorter) scale = d.u64_lead.scale_shorter[z];
+  //   c -= shorter;
+  // In asm for the reasons given in write_u32.
+  uint64_t z = count_digits_tables::index_of(v);
+  uint64_t c = d.cd_tables.estimate[z];
+  uint64_t scale = d.u64_lead.scale[z];
+  ZMIJ_ASM(("cmp %[t], %[v]\n\tcmovb %[l], %[s]\n\tsbb $0, %[c]"
+            : [s] "+r"(scale), [c] "+r"(c)
+            : [v] "r"(v), [t] "m"(d.cd_tables.threshold[z]),
+              [l] "m"(d.u64_lead.scale_shorter[z])
+            : "cc"));
+#    else
   uint64_t c = count_digits(v, d);
+  uint64_t scale = d.u64_lead.scale[c];
+#    endif
   uint64_t q = v / 100000000;
   uint64_t low = v - q * 100000000;
   uint64_t head = q / 100000000;  // <= 1844
@@ -1088,7 +1136,7 @@ ZMIJ_INLINE auto write_u64(char* out, uint64_t v, const data& d) noexcept
   // A mask and not ?:, which GCC turns into a branch.
   uint64_t lead = low ^ ((low ^ mid) & (0 - uint64_t(q != 0)));
   d.head4.write(out, head, c, d.frac100);
-  __m128i ascii = to_ascii8x2(lead * d.u64_lead.scale[c], low, d);
+  __m128i ascii = to_ascii8x2(lead * scale, low, d);
   _mm_storel_epi64(reinterpret_cast<__m128i*>(out + d.u64_lead.lead_off[c]),
                    ascii);
   __m128d low_block = _mm_castsi128_pd(ascii);
