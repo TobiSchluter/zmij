@@ -93,6 +93,36 @@ ZMIJ_INLINE auto select(uint64_t condition, int64_t true_value,
   return false_value;
 }
 
+// Returns condition as 0 or 1 in a full-width register. x86-64 compilers set a
+// bool with a byte write (SETcc) that keeps the rest of the register, so the
+// result depends on whatever the register held before. Requiring a whole
+// register makes them clear it first.
+ZMIJ_INLINE auto to_flag(bool condition) noexcept -> unsigned {
+  unsigned flag = condition;
+  if (ZMIJ_X86_64) ZMIJ_ASM(("" : "+r"(flag)));
+  return flag;
+}
+
+// Returns a shift count computed from a byte in a full-width register. Clang
+// otherwise does the arithmetic in 8 bits, loading the constant with a byte
+// move that waits for the register's previous value (llvm/llvm-project#34055).
+ZMIJ_INLINE auto to_shift(int count) noexcept -> unsigned {
+  unsigned shift = unsigned(count);
+  if (ZMIJ_CLANG_VERSION && ZMIJ_X86_64) ZMIJ_ASM(("" : "+r"(shift)));
+  return shift;
+}
+
+// The type of the flags that select the digits written by the shortest path.
+// Clang on x86-64 generates faster code when they are integers in full-width
+// registers (see to_flag): it computes each flag once instead of rederiving it
+// at every use. GCC and AArch64 compilers do better with bool.
+constexpr bool use_int_flags = ZMIJ_CLANG_VERSION && ZMIJ_X86_64;
+using digit_flag = std::conditional<use_int_flags, unsigned, bool>::type;
+
+ZMIJ_INLINE auto to_digit_flag(bool condition) noexcept -> digit_flag {
+  return use_int_flags ? digit_flag(to_flag(condition)) : condition;
+}
+
 using zmij::detail::bigint;
 using zmij::detail::byteswap;
 using zmij::detail::clz;
@@ -392,12 +422,13 @@ struct float_shuffle_table {
 
   // A `dec_exp` outside the fixed range clamps onto the scientific slot.
   ZMIJ_CONSTEXPR auto get_entry(int dec_exp, int num_digits,
-                                bool has_last_digit,
-                                bool has_extra_digit) const noexcept -> entry {
+                                digit_flag has_last_digit,
+                                digit_flag has_extra_digit) const noexcept
+      -> entry {
     unsigned rel = unsigned(dec_exp - traits::min_fixed_dec_exp);
     unsigned slot = rel < unsigned(sci_slot) ? rel : unsigned(sci_slot);
     int sig_index = has_last_digit ? num_bcd_digits : num_digits - 1;
-    int idx = int(slot) * num_variants + sig_index * 2 + has_extra_digit;
+    int idx = int(slot) * num_variants + sig_index * 2 + int(has_extra_digit);
     return entry{&data[idx * 16], data[idx * 16 + 15]};
   }
 
@@ -940,7 +971,8 @@ ZMIJ_INLINE auto to_digits<32>(uint64_t value, const data& d) noexcept
 // is set. On SIMD, folds the shift into the digit shuffle to avoid a
 // dependent 16-byte memmove.
 ZMIJ_INLINE void write_digits(char* buffer, dec_digits<64>::digits_type digits,
-                              bool drop_leading_zero, const data& d) noexcept {
+                              digit_flag drop_leading_zero,
+                              const data& d) noexcept {
   if (!ZMIJ_USE_NEON && !ZMIJ_USE_SSE4_1) {
     (void)d;
     memcpy(buffer, &digits, sizeof(digits));
@@ -960,15 +992,16 @@ ZMIJ_INLINE void write_digits(char* buffer, dec_digits<64>::digits_type digits,
 }
 
 ZMIJ_INLINE void write_digits(char* buffer, uint64_t digits,
-                              bool drop_leading_zero, const data&) noexcept {
+                              digit_flag drop_leading_zero,
+                              const data&) noexcept {
   unsigned shift = unsigned(drop_leading_zero) * 8;
   digits = is_big_endian ? digits << shift : digits >> shift;
   memcpy(buffer, &digits, sizeof(digits));
 }
 
 ZMIJ_INLINE auto write_float_simd(char* buffer, const dec_digits<32>& dig,
-                                  int last_digit, bool has_last_digit,
-                                  bool has_extra_digit, int dec_exp,
+                                  int last_digit, digit_flag has_last_digit,
+                                  digit_flag has_extra_digit, int dec_exp,
                                   const data& d) noexcept -> char* {
   // Inserted whole into lane 1: byte 0 of the entry lands at register byte
   // exp_pos (8), so the exp string fills exp_pos..exp_pos+3, its '.' and '0'
@@ -999,8 +1032,9 @@ ZMIJ_INLINE auto write_float_simd(char* buffer, const dec_digits<32>& dig,
   return buffer + entry.length;
 }
 
-ZMIJ_INLINE auto write_float_simd(char*, const dec_digits<64>&, int, bool, bool,
-                                  int, const data&) noexcept -> char* {
+ZMIJ_INLINE auto write_float_simd(char*, const dec_digits<64>&, int, digit_flag,
+                                  digit_flag, int, const data&) noexcept
+    -> char* {
   return nullptr;
 }
 
@@ -1050,7 +1084,7 @@ struct shortest_decimal {
   uint64_t sig;
   int exp;
   int last_digit ZMIJ_DEFAULT(0);
-  bool has_last_digit ZMIJ_DEFAULT(false);
+  digit_flag has_last_digit ZMIJ_DEFAULT(false);
 };
 
 // Here be 🐉s.
@@ -1082,12 +1116,21 @@ ZMIJ_INLINE auto to_decimal(UInt bin_sig, int64_t raw_exp, bool regular,
     bool round_up = half_ulp > ~uint64_t(0) - fractional;
     bool round_down = (half_ulp >> 1) > fractional;
     integral += round_up;
+    digit_flag has_last_digit = false;
+    if (use_int_flags) {
+      // The test in the return below as one comparison: half_ulp / 2 is
+      // positive, so 0 fails. Clang is faster with it ahead of the digit.
+      uint64_t upper = fractional + half_ulp;  // Wraps when rounding up.
+      has_last_digit = to_digit_flag((upper < fractional ? 0 : fractional) >=
+                                     (half_ulp >> 1));
+    }
 
     int digit = int(umul128_add_hi64(fractional, 10, (uint64_t(1) << 63) - 1));
     // ceil(y * 10 / 2**64) for y = fractional - half_ulp / 2, as floor + 1:
     // they differ only for y = 0 or 2**63, which no power of two hits.
     int lo = int(umul128_hi64(fractional - (half_ulp >> 1), 10)) + 1;
     if (digit < lo) digit = lo;
+    if (use_int_flags) return {integral, dec_exp, digit, has_last_digit};
     return {integral, dec_exp, digit, (round_up + round_down) == 0};
   }
 
@@ -1117,13 +1160,22 @@ ZMIJ_INLINE auto to_decimal(UInt bin_sig, int64_t raw_exp, bool regular,
     uint32_t fractional = uint32_t(p);
 
     // Fits: shift is at most 32, so pow10_hi >> (65 - shift) < 2**31.
-    uint32_t half_ulp = uint32_t((pow10_hi >> (65 - shift)) + even);
+    uint32_t half_ulp = uint32_t((pow10_hi >> to_shift(65 - shift)) + even);
     bool round_up = uint32_t(fractional + half_ulp) < fractional;
     bool round_down = half_ulp > fractional;
     integral += round_up;
+    digit_flag has_last_digit = false;
+    if (use_int_flags) {
+      // The test in the return below as one comparison: a wrapped upper is
+      // below half_ulp. Clang is faster with it ahead of the digit.
+      uint32_t upper = fractional + half_ulp;  // Wraps when rounding up.
+      has_last_digit =
+          to_digit_flag((upper < fractional ? upper : fractional) >= half_ulp);
+    }
 
     uint32_t offset = d.float_digit_offsets[fractional >> 28];
     int digit = int(uint32_t(fractional + offset) >> 28);
+    if (use_int_flags) return {integral, dec_exp, digit, has_last_digit};
     return {integral, dec_exp, digit, (round_up + round_down) == 0};
   }
 
@@ -1156,15 +1208,24 @@ ZMIJ_INLINE auto to_decimal(UInt bin_sig, int64_t raw_exp, bool regular,
   uint64_t integral = p.hi >> extra_shift;
   uint64_t fractional = p.hi << (64 - extra_shift) | p.lo >> extra_shift;
 
-  uint64_t half_ulp = (pow10.hi >> (extra_shift + 1 - shift)) + even;
+  uint64_t half_ulp = (pow10.hi >> to_shift(extra_shift + 1 - shift)) + even;
   bool round_up = fractional + half_ulp < fractional;
   bool round_down = half_ulp > fractional;
   integral += round_up;  // Compute integral before digit.
+  digit_flag has_last_digit = false;
+  if (use_int_flags) {
+    // The test in the return below as one comparison: a wrapped upper is
+    // below half_ulp. Clang is faster with it ahead of the digit.
+    uint64_t upper = fractional + half_ulp;  // Wraps when rounding up.
+    has_last_digit =
+        to_digit_flag((upper < fractional ? upper : fractional) >= half_ulp);
+  }
 
   // Derive the extra digit from the fractional part (parallel with rounding),
   // indexing digit_offsets by its top 4 bits, read from p.hi alone.
   uint64_t offset = d.digit_offsets[(p.hi >> (extra_shift - 4)) & 15];
   int digit = int((fractional + offset) >> 60);
+  if (use_int_flags) return {integral, dec_exp, digit, has_last_digit};
   return {integral, dec_exp, digit, (round_up + round_down) == 0};
 }
 
@@ -1192,7 +1253,7 @@ ZMIJ_INLINE auto round_even(scaled_value value) noexcept -> uint64_t {
   // A tie rounds up when the integral is odd or the tail is nonzero. Adding
   // half - 1 + tie_up to the fraction then carries out exactly when rounding
   // up: for a fraction above half, or equal to it with tie_up set.
-  uint64_t tie_up = (value.integral & 1) | (value.fraction_tail != 0);
+  uint64_t tie_up = (value.integral & 1) | to_flag(value.fraction_tail != 0);
   uint64_t sum = value.fraction + (half - 1 + tie_up);
   return value.integral + (sum < value.fraction);
 }
@@ -1220,7 +1281,7 @@ ZMIJ_INLINE auto to_decimal(uint64_t bin_sig, int bin_exp,
     // A tie (last digit 5, nothing below it) rounds up when dec_sig is odd;
     // tie_up also covers a 5 with a nonzero fraction below it.
     uint64_t tie_up =
-        (dec_sig & 1) | ((scaled.fraction | scaled.fraction_tail) != 0);
+        (dec_sig & 1) | to_flag((scaled.fraction | scaled.fraction_tail) != 0);
     dec_sig += last_digit + tie_up > 5;
     ++dec_exp;
   }
@@ -1331,9 +1392,9 @@ auto write(char* buffer, Float value) noexcept -> char* {
     dec = ::to_decimal<Float>(bin_sig | traits::implicit_bit, bin_exp,
                               bin_sig != 0, *d);
   }
-  bool has_last_digit = dec.has_last_digit;
-  bool has_extra_digit = dec.sig >= threshold;
-  int dec_exp = dec.exp + traits::max_digits10 - 2 + has_extra_digit;
+  digit_flag has_last_digit = dec.has_last_digit;
+  digit_flag has_extra_digit = to_digit_flag(dec.sig >= threshold);
+  int dec_exp = dec.exp + traits::max_digits10 - 2 + int(has_extra_digit);
   if ZMIJ_UNLIKELY (traits::num_bits == 32 && dec.sig < uint32_t(1e6)) {
     dec.sig = 10 * dec.sig + uint64_t(-int(has_last_digit) & dec.last_digit);
     has_last_digit = false;
@@ -1375,15 +1436,15 @@ auto write(char* buffer, Float value) noexcept -> char* {
       buffer[bcd_size] = char(_mm_extract_epi8(digits, 15));
       start[layout.point_pos] = '.';
       buffer[layout.last_digit_pos[has_extra_digit]] = last_digit;
-      return buffer + layout.end_pos[num_digits + has_extra_digit - 1];
+      return buffer + layout.end_pos[num_digits + int(has_extra_digit) - 1];
     }
 #endif  // ZMIJ_USE_SSE4_1
-    write_digits(buffer, dig.digits, !has_extra_digit, *d);
-    buffer[bcd_size + has_extra_digit - 1] = last_digit;
+    write_digits(buffer, dig.digits, digit_flag(has_extra_digit ^ 1), *d);
+    buffer[bcd_size + int(has_extra_digit) - 1] = last_digit;
     unsigned point_pos = layout.point_pos;
     memmove(start + layout.shift_pos, start + point_pos, bcd_size);
     start[point_pos] = '.';
-    return buffer + layout.end_pos[num_digits + has_extra_digit - 1];
+    return buffer + layout.end_pos[num_digits + int(has_extra_digit) - 1];
   }
 
   buffer += has_extra_digit;
@@ -1631,7 +1692,8 @@ auto write_fixed(char* buffer, Float value, int precision) noexcept -> char* {
   // A one-too-small dec_exp estimate leaves 19 significant digits, so derive
   // the count (and the exact leading exponent) from the truncated integral.
   uint64_t integral = scaled.integral;
-  bool has_fraction = (scaled.fraction | scaled.fraction_tail) != 0;
+  unsigned has_fraction =
+      to_flag((scaled.fraction | scaled.fraction_tail) != 0);
   int num_scaled_digits = 18 + (integral >= pow10s[18]);
   int lead_exp = dec_exp + num_scaled_digits - 1;
   int num_digits = lead_exp + 1 + precision;  // significant digits to emit
@@ -1662,7 +1724,7 @@ auto write_fixed(char* buffer, Float value, int precision) noexcept -> char* {
     // A tie rounds up when dec_sig is odd; tie_up also covers a remainder of
     // exactly half with a nonzero fraction below it.
     uint64_t tie_up = (dec_sig & 1) | has_fraction;
-    dec_sig += remainder + tie_up > half;
+    dec_sig += to_flag(remainder + tie_up > half);
   } else {
     dec_sig = round_even(scaled);
   }
